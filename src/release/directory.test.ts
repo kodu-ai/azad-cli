@@ -46,7 +46,12 @@ function served(options?: Parameters<typeof fakeRelease>[1]) {
   return {
     ...fake,
     home,
-    source: { fetcher: fake.fetcher, trust: fake.trust, home },
+    source: {
+      fetcher: fake.fetcher,
+      trust: fake.trust,
+      pqTrust: fake.pqTrust,
+      home,
+    },
   }
 }
 
@@ -63,6 +68,7 @@ test("latest is downloaded, verified and unpacked into the cache as the drivers 
   expect(f.requested).toEqual([
     "/api/v3/releases/latest.json",
     "/api/v3/releases/5.30.0/manifest.json",
+    "/api/v3/releases/5.30.0/manifest.json.pqsig",
     "/api/v3/releases/5.30.0/updater-5.30.0.tar.gz",
     "/api/v3/releases/5.30.0/web-5.30.0.tar.gz",
     "/api/v3/releases/5.30.0/agent-connect-manifest.json",
@@ -74,7 +80,7 @@ test("latest is downloaded, verified and unpacked into the cache as the drivers 
     signed: true,
     agentConnect: { version: "0.4.0" },
   })
-  // The signed manifest verbatim, the archives kept beside the unpacked trees.
+  // The signed manifest and its post-quantum sidecar verbatim, the archives kept beside the unpacked trees.
   expect(
     readFileSync(join(directory, "manifest.json")).equals(
       Buffer.from(
@@ -84,9 +90,19 @@ test("latest is downloaded, verified and unpacked into the cache as the drivers 
       )
     )
   ).toBe(true)
+  expect(
+    readFileSync(join(directory, "manifest.json.pqsig")).equals(
+      Buffer.from(
+        await (
+          await f.fetcher("https://api.azad.pro/api/v3/releases/5.30.0/manifest.json.pqsig", {})
+        ).arrayBuffer()
+      )
+    )
+  ).toBe(true)
   expect(readdirSync(directory).sort()).toEqual([
     "agent-connect-manifest.json",
     "manifest.json",
+    "manifest.json.pqsig",
     "payload",
     "release.json",
     "updater-5.30.0.tar.gz",
@@ -141,13 +157,64 @@ test("a cached archive that no longer matches the signed manifest is downloaded 
   expect(readFileSync(join(directory, "web-5.30.0.tar.gz")).length).toBeGreaterThan(7)
 })
 
-test("a manifest whose signature does not verify is refused, and nothing is cached", async () => {
-  const f = served({ tamper: "signature" })
-  await expect(publicRelease("latest", f.source)).rejects.toThrow(
-    "The release manifest signature is invalid."
+test("a legacy cached release missing manifest.json.pqsig is cleanly re-downloaded and verified", async () => {
+  const f = served()
+  await publicRelease("5.30.0", f.source)
+  const directory = publicReleaseDirectory("5.30.0", f.home)
+  rmSync(join(directory, "manifest.json.pqsig"))
+  f.requested.length = 0
+  const release = await publicRelease("5.30.0", f.source)
+  expect(release.version).toBe("5.30.0")
+  expect(f.requested).toContain("/api/v3/releases/5.30.0/manifest.json.pqsig")
+  expect(existsSync(join(directory, "manifest.json.pqsig"))).toBe(true)
+  // Once re-downloaded with the sidecar, the cache is reused offline again.
+  f.requested.length = 0
+  expect((await publicRelease("5.30.0", f.source)).version).toBe("5.30.0")
+  expect(f.requested).toEqual([])
+})
+
+test("a cached release with a tampered sidecar or modified manifest bytes is re-downloaded", async () => {
+  const f = served()
+  await publicRelease("5.30.0", f.source)
+  const directory = publicReleaseDirectory("5.30.0", f.home)
+  // Corrupted sidecar in cache triggers re-download.
+  const originalSidecar = JSON.parse(
+    readFileSync(join(directory, "manifest.json.pqsig"), "utf8")
   )
-  expect(f.requested).not.toContain("/api/v3/releases/5.30.0/updater-5.30.0.tar.gz")
-  expect(existsSync(publicReleaseDirectory("5.30.0", f.home))).toBe(false)
+  writeFileSync(
+    join(directory, "manifest.json.pqsig"),
+    JSON.stringify({ ...originalSidecar, p384: "AAAA" })
+  )
+  f.requested.length = 0
+  await publicRelease("5.30.0", f.source)
+  expect(f.requested).toContain("/api/v3/releases/5.30.0/manifest.json.pqsig")
+
+  // Trailing whitespace on cached manifest.json keeps Ed25519 valid over
+  // canonical JSON, but violates the `.pqsig` over exact bytes -> re-download.
+  writeFileSync(
+    join(directory, "manifest.json"),
+    `${readFileSync(join(directory, "manifest.json"), "utf8")}\n`
+  )
+  f.requested.length = 0
+  await publicRelease("5.30.0", f.source)
+  expect(f.requested).toContain("/api/v3/releases/5.30.0/manifest.json")
+  expect(f.requested).toContain("/api/v3/releases/5.30.0/manifest.json.pqsig")
+})
+
+test("a manifest whose signature or post-quantum sidecar does not verify is refused, and nothing is cached", async () => {
+  for (const [options, message] of [
+    [{ tamper: "signature" }, "The release manifest signature is invalid."],
+    [{ tamper: "pq-missing" }, "post-quantum signature (5.30.0/manifest.json.pqsig) is missing"],
+    [{ tamper: "pq-mldsa" }, "ML-DSA-65 signature is invalid"],
+    [{ tamper: "pq-p384" }, "P-384 signature is invalid"],
+    [{ tamper: "pq-manifest-bytes" }, "ML-DSA-65 signature is invalid"],
+    [{ pqKeyId: "untrusted-pq" }, "does not trust"],
+  ] as [Parameters<typeof fakeRelease>[1], string][]) {
+    const f = served(options)
+    await expect(publicRelease("latest", f.source)).rejects.toThrow(message)
+    expect(f.requested).not.toContain("/api/v3/releases/5.30.0/updater-5.30.0.tar.gz")
+    expect(existsSync(publicReleaseDirectory("5.30.0", f.home))).toBe(false)
+  }
 })
 
 test("an artifact whose digest differs from the signed manifest is refused, and nothing is cached", async () => {
@@ -242,4 +309,10 @@ test("a recorded release comes from the cache, a local build by its commit, and 
   await expect(
     recordedRelease({ version: "5.30.0", sourceSha: "d".repeat(40) }, f.source)
   ).rejects.toThrow("a local build that is no longer cached")
+  // A published manifest missing its `.pqsig` sidecar is reported as a missing
+  // post-quantum signature, not mistaken for a missing local build.
+  const missingPq = served({ versions: ["5.30.0"], tamper: "pq-missing" })
+  await expect(
+    recordedRelease({ version: "5.30.0", sourceSha: sha }, missingPq.source)
+  ).rejects.toThrow("post-quantum signature (5.30.0/manifest.json.pqsig) is missing")
 })

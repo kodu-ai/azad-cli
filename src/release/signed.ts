@@ -1,3 +1,4 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js"
 import { spawnSync } from "node:child_process"
 import { createHash, createPublicKey, verify } from "node:crypto"
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
@@ -21,6 +22,28 @@ export const RELEASE_TRUST: readonly ReleaseKey[] = [
 
 /** A trusted Ed25519 release key: raw 32 bytes in base64. */
 export type ReleaseKey = { id: string; publicKey: string }
+
+/**
+ * A trusted post-quantum release key: raw ML-DSA-65 public key (1952 bytes)
+ * and P-384 SubjectPublicKeyInfo DER, both base64.
+ */
+export type PqReleaseKey = { id: string; mldsa65: string; p384: string }
+
+/**
+ * The post-quantum keys this CLI trusts for Azad release manifest sidecars
+ * (`manifest.json.pqsig`), pinned here and never read from the origin it
+ * downloads from: the same list as `RELEASE_PQ_TRUST` in the app's
+ * `packages/contracts/src/release-pq.ts`. A rotation adds the new key in a
+ * CLI release before releases are signed with it.
+ */
+export const RELEASE_PQ_TRUST: readonly PqReleaseKey[] = [
+  {
+    id: "azad-release-pq-1",
+    mldsa65:
+      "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",
+    p384: "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEtoX2wUi+jQ5dj8SvTfjlCyG7HqUkZiF0Mp7FigUVvc42cO2nhU3P3SrKn9CkN55J+FJZrmhjqIEZ/0wK9XDTVDTO9fgMc+DDmP7o/DJviAugiRuRCeV2QO5KpvqP8pJ7",
+  },
+]
 
 /** Where production publishes public releases. */
 export const RELEASE_ORIGIN = "https://api.azad.pro"
@@ -128,16 +151,31 @@ function isJsonObject(
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+const utf8 = new TextEncoder()
+
+/** Orders two keys by their UTF-8 bytes, which is Unicode code point order. */
+function compareKeys(a: string, b: string): number {
+  const left = utf8.encode(a)
+  const right = utf8.encode(b)
+  const shared = Math.min(left.length, right.length)
+  for (let index = 0; index < shared; index++) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0)
+    if (difference !== 0) return difference
+  }
+  return left.length - right.length
+}
+
 /**
- * The canonical JSON a release signature covers: object keys sorted, no
- * whitespace. It must stay byte-identical to the app's `canonical`
- * (hosts/agent-connect/release/release.ts), which signs.
+ * The canonical JSON a release signature covers: object keys in Unicode code
+ * point (UTF-8 byte) order, no whitespace. It must stay byte-identical to
+ * the app's `canonicalJson` (`packages/contracts/src/self-host-release.ts`)
+ * and `canonical` (`hosts/agent-connect/release/release.ts`), which sign.
  */
 export function canonical(value: JsonValue): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`
   if (isJsonObject(value))
     return `{${Object.entries(value)
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareKeys(a, b))
       .map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`)
       .join(",")}}`
   return JSON.stringify(value)
@@ -180,7 +218,7 @@ export function verifyManifest(
   const { signature: _signature, ...unsigned } = raw
   const valid = verify(
     null,
-    new TextEncoder().encode(canonical(unsigned)),
+    utf8.encode(canonical(unsigned)),
     createPublicKey({
       key: {
         kty: "OKP",
@@ -193,6 +231,104 @@ export function verifyManifest(
   )
   if (!valid) throw new CliError("The release manifest signature is invalid.")
   return manifest
+}
+
+const base64Schema = z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/u)
+
+/** A post-quantum manifest sidecar (`manifest.json.pqsig`): both signatures over the exact manifest bytes. */
+const pqSidecarSchema = z.strictObject({
+  keyId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/u),
+  /** ML-DSA-65 signature (3309 bytes), base64. */
+  mldsa65: base64Schema.max(8192),
+  /** ECDSA P-384 SHA-384 signature in DER, base64. */
+  p384: base64Schema.max(256),
+})
+
+/**
+ * Verifies a release manifest's post-quantum sidecar (`manifest.json.pqsig`)
+ * against the exact raw `manifestBytes`: requires BOTH ML-DSA-65 (FIPS 204,
+ * pure, empty context) AND ECDSA P-384 with SHA-384 (DER) by a pinned key.
+ *
+ * @returns The id of the trusted key that signed the sidecar.
+ * @throws CliError When the sidecar is malformed, its key is not trusted, or
+ *   either signature does not verify.
+ */
+export function verifyManifestSidecar(
+  manifestBytes: Uint8Array,
+  sidecarText: string,
+  pqTrust: readonly PqReleaseKey[] = RELEASE_PQ_TRUST
+): string {
+  let parsed: z.infer<typeof pqSidecarSchema>
+  try {
+    parsed = pqSidecarSchema.parse(JSON.parse(sidecarText))
+  } catch {
+    throw new CliError("The release's post-quantum signature is malformed.")
+  }
+  const key = pqTrust.find((candidate) => candidate.id === parsed.keyId)
+  if (!key)
+    throw new CliError(
+      `The release's post-quantum signature is signed with key ${parsed.keyId}, which this azad does not trust. Update azad.`
+    )
+  let mldsaPublicKey: Uint8Array
+  try {
+    mldsaPublicKey = Uint8Array.fromBase64(key.mldsa65)
+  } catch {
+    throw new CliError(
+      "A trusted post-quantum release key must be raw ML-DSA-65."
+    )
+  }
+  if (mldsaPublicKey.byteLength !== 1952)
+    throw new CliError(
+      "A trusted post-quantum release key must be raw ML-DSA-65."
+    )
+  let mldsaValid = false
+  try {
+    mldsaValid = ml_dsa65.verify(
+      Uint8Array.fromBase64(parsed.mldsa65),
+      manifestBytes,
+      mldsaPublicKey
+    )
+  } catch {
+    mldsaValid = false
+  }
+  if (!mldsaValid)
+    throw new CliError("The release's ML-DSA-65 signature is invalid.")
+  let p384PublicKey: ReturnType<typeof createPublicKey>
+  try {
+    p384PublicKey = createPublicKey({
+      key: Buffer.from(Uint8Array.fromBase64(key.p384)),
+      format: "der",
+      type: "spki",
+    })
+  } catch {
+    throw new CliError(
+      "A trusted post-quantum release key must be a P-384 SPKI key."
+    )
+  }
+  if (
+    p384PublicKey.asymmetricKeyType !== "ec" ||
+    p384PublicKey.asymmetricKeyDetails?.namedCurve !== "secp384r1"
+  )
+    throw new CliError(
+      "A trusted post-quantum release key must be a P-384 SPKI key."
+    )
+  let p384Valid = false
+  try {
+    p384Valid = verify(
+      "sha384",
+      manifestBytes,
+      {
+        key: p384PublicKey,
+        dsaEncoding: "der",
+      },
+      Uint8Array.fromBase64(parsed.p384)
+    )
+  } catch {
+    p384Valid = false
+  }
+  if (!p384Valid)
+    throw new CliError("The release's P-384 signature is invalid.")
+  return key.id
 }
 
 /**
@@ -230,10 +366,11 @@ export function verifyArtifact(
     )
 }
 
-/** A verified release: its manifest, the manifest's exact bytes and their digest. */
+/** A verified release: its manifest, the manifest's exact bytes, its post-quantum sidecar and its digest. */
 export type VerifiedRelease = {
   manifest: ReleaseManifest
   bytes: Uint8Array
+  sidecar: Uint8Array
   manifestSha256: string
 }
 
@@ -247,6 +384,7 @@ export function releaseClient(options: {
   origin?: string
   fetcher?: Fetcher
   trust?: readonly ReleaseKey[]
+  pqTrust?: readonly PqReleaseKey[]
 }) {
   const origin = options.origin ?? RELEASE_ORIGIN
   const fetcher = options.fetcher ?? fetch
@@ -286,11 +424,28 @@ export function releaseClient(options: {
         `The manifest of Azad ${version} differs from the digest the latest pointer names.`
       )
     const manifest = verifyManifest(bytes, options.trust)
+    let sidecar: Uint8Array
+    try {
+      sidecar = await get(`${version}/manifest.json.pqsig`)
+    } catch (error) {
+      if (error instanceof ReleaseNotFoundError)
+        throw new CliError(
+          `The release's post-quantum signature (${version}/manifest.json.pqsig) is missing.`
+        )
+      throw error
+    }
+    let sidecarText: string
+    try {
+      sidecarText = new TextDecoder("utf-8", { fatal: true }).decode(sidecar)
+    } catch {
+      throw new CliError("The release's post-quantum signature is malformed.")
+    }
+    verifyManifestSidecar(bytes, sidecarText, options.pqTrust)
     if (manifest.version !== version)
       throw new CliError(
         `The manifest of Azad ${version} names another version.`
       )
-    return { manifest, bytes, manifestSha256: digest }
+    return { manifest, bytes, sidecar, manifestSha256: digest }
   }
   /**
    * The latest pointer: the version azad.pro runs now and its manifest's

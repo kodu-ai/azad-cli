@@ -10,8 +10,15 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { CliError } from "../error"
-import { fakeRelease } from "../../test/fake-release"
-import { releaseClient, verifyManifest } from "./signed"
+import { fakePqReleaseSigner, fakeRelease } from "../../test/fake-release"
+import {
+  canonical,
+  RELEASE_PQ_TRUST,
+  releaseClient,
+  ReleaseNotFoundError,
+  verifyManifest,
+  verifyManifestSidecar,
+} from "./signed"
 
 const roots: string[] = []
 afterEach(() => {
@@ -32,6 +39,7 @@ const served = (options?: Parameters<typeof fakeRelease>[1]) => {
       origin: "https://releases.test",
       fetcher: fake.fetcher,
       trust: fake.trust,
+      pqTrust: fake.pqTrust,
     }),
   }
 }
@@ -72,23 +80,119 @@ test("latest resolves through the pointer, and the updater unpacks privately aft
   expect(requested).toEqual([
     "/api/v3/releases/latest.json",
     "/api/v3/releases/5.30.0/manifest.json",
+    "/api/v3/releases/5.30.0/manifest.json.pqsig",
     "/api/v3/releases/5.30.0/updater-5.30.0.tar.gz",
   ])
+  expect(release.sidecar.byteLength).toBeGreaterThan(0)
 })
 
-test("an exact version reads its manifest without the pointer", async () => {
+test("an exact version reads its manifest and post-quantum sidecar without the pointer", async () => {
   const { client, requested } = served()
-  expect((await client.release("5.30.0")).manifest.version).toBe("5.30.0")
-  expect(requested).toEqual(["/api/v3/releases/5.30.0/manifest.json"])
+  const release = await client.release("5.30.0")
+  expect(release.manifest.version).toBe("5.30.0")
+  expect(release.sidecar.byteLength).toBeGreaterThan(0)
+  expect(requested).toEqual([
+    "/api/v3/releases/5.30.0/manifest.json",
+    "/api/v3/releases/5.30.0/manifest.json.pqsig",
+  ])
   await expect(client.release("v4.30")).rejects.toThrow("exact x.y.z")
 })
 
-test("every mismatch with the signed manifest or the pointer is refused", async () => {
+test("canonical orders object keys by UTF-8 code points regardless of locale", () => {
+  // In UTF-8 / Unicode code point order: "B" (0x42) < "_" (0x5f) < "a" (0x61) < "é" (0xc3 0xa9).
+  expect(canonical({ a: 1, B: 2, _: 3, é: 4, A: 5 })).toBe(
+    '{"A":5,"B":2,"_":3,"a":1,"é":4}'
+  )
+})
+
+test("verifyManifestSidecar requires both ML-DSA-65 and P-384 over exact manifest bytes and supports key rotation", () => {
+  const first = fakePqReleaseSigner("pq-key-1")
+  const second = fakePqReleaseSigner("pq-key-2")
+  const trust = [first.publicKey, second.publicKey] as const
+  const manifest = new TextEncoder().encode('{"version":"5.30.0"}\n')
+
+  expect(verifyManifestSidecar(manifest, first.sign(manifest), trust)).toBe(
+    "pq-key-1"
+  )
+  expect(verifyManifestSidecar(manifest, second.sign(manifest), trust)).toBe(
+    "pq-key-2"
+  )
+
+  const other = new TextEncoder().encode('{"version":"5.30.0"}')
+  // Whitespace-only change to manifest bytes fails sidecar verification.
+  expect(() =>
+    verifyManifestSidecar(other, first.sign(manifest), trust)
+  ).toThrow("ML-DSA-65 signature is invalid")
+
+  // Valid P-384 alone (corrupted ML-DSA-65) is refused.
+  const badMldsa = new Uint8Array(first.signMldsa(manifest))
+  badMldsa[10] ^= 0x01
+  expect(() =>
+    verifyManifestSidecar(
+      manifest,
+      first.sign(manifest, { mldsa65: badMldsa.toBase64() }),
+      trust
+    )
+  ).toThrow("ML-DSA-65 signature is invalid")
+
+  // Valid ML-DSA-65 alone (corrupted or wrong-message P-384) is refused.
+  expect(() =>
+    verifyManifestSidecar(
+      manifest,
+      first.sign(manifest, {
+        p384: first.signP384(other).toString("base64"),
+      }),
+      trust
+    )
+  ).toThrow("P-384 signature is invalid")
+  const badP384 = new Uint8Array(first.signP384(manifest))
+  badP384[badP384.length - 1] ^= 0x01
+  expect(() =>
+    verifyManifestSidecar(
+      manifest,
+      first.sign(manifest, { p384: badP384.toBase64() }),
+      trust
+    )
+  ).toThrow("P-384 signature is invalid")
+
+  // Untrusted keyId is refused (both unknown id and default pinned RELEASE_PQ_TRUST).
+  expect(() =>
+    verifyManifestSidecar(
+      manifest,
+      first.sign(manifest, { keyId: "rogue-pq" }),
+      trust
+    )
+  ).toThrow("does not trust")
+  expect(() =>
+    verifyManifestSidecar(manifest, first.sign(manifest), RELEASE_PQ_TRUST)
+  ).toThrow("does not trust")
+
+  // Malformed sidecars (bad JSON, missing fields, extra fields, non-base64) are refused.
+  for (const text of [
+    "",
+    "<html>404</html>",
+    "{}",
+    '{"keyId":"pq-key-1"}',
+    JSON.stringify({ ...JSON.parse(first.sign(manifest)), extra: true }),
+    JSON.stringify({ keyId: "pq-key-1", mldsa65: "not!base64", p384: "AA==" }),
+  ])
+    expect(() => verifyManifestSidecar(manifest, text, trust)).toThrow(
+      "malformed"
+    )
+})
+
+test("every mismatch with the signed manifest, sidecar or pointer is refused", async () => {
   const cases: [Parameters<typeof fakeRelease>[1], string][] = [
     [{ tamper: "pointer-digest" }, "differs from the digest"],
     [{ tamper: "pointer-source" }, "names another source"],
     [{ tamper: "version" }, "names another version"],
     [{ keyId: "someone-else" }, "does not trust"],
+    [{ tamper: "pq-missing" }, "post-quantum signature (5.30.0/manifest.json.pqsig) is missing"],
+    [{ tamper: "pq-mldsa" }, "ML-DSA-65 signature is invalid"],
+    [{ tamper: "pq-p384" }, "P-384 signature is invalid"],
+    [{ tamper: "pq-malformed" }, "post-quantum signature is malformed"],
+    [{ tamper: "pq-manifest-bytes" }, "ML-DSA-65 signature is invalid"],
+    [{ pqKeyId: "someone-else-pq" }, "does not trust"],
   ]
   for (const [options, message] of cases) {
     const { client } = served(options)
@@ -96,6 +200,31 @@ test("every mismatch with the signed manifest or the pointer is refused", async 
     await expect(outcome).rejects.toBeInstanceOf(CliError)
     await expect(outcome).rejects.toThrow(message)
   }
+  // A missing `.pqsig` for an existing manifest is a CliError, never ReleaseNotFoundError.
+  const missingSidecar = served({ tamper: "pq-missing" })
+  try {
+    await missingSidecar.client.release("5.30.0")
+    expect.unreachable()
+  } catch (error) {
+    expect(error).toBeInstanceOf(CliError)
+    expect(error).not.toBeInstanceOf(ReleaseNotFoundError)
+  }
+  // Non-200 HTTP responses for `.pqsig` also fail closed.
+  const okRelease = fakeRelease(scratch())
+  const failingSidecarClient = releaseClient({
+    origin: "https://releases.test",
+    trust: okRelease.trust,
+    pqTrust: okRelease.pqTrust,
+    fetcher: async (url, init) => {
+      if (url.endsWith("/manifest.json.pqsig"))
+        return new Response("upstream error", { status: 503 })
+      return await okRelease.fetcher(url, init)
+    },
+  })
+  await expect(failingSidecarClient.release("5.30.0")).rejects.toThrow(
+    "HTTP 503"
+  )
+
   const { client } = served({ tamper: "archive" })
   const release = await client.release("latest")
   await expect(

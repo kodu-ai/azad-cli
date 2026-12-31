@@ -33,11 +33,16 @@ function fixture(
     installed?: string | null
     initialized?: boolean
     statusFails?: boolean
+    tamper?: Parameters<typeof fakeRelease>[1] extends infer O
+      ? O extends { tamper?: infer T }
+        ? T
+        : never
+      : never
   } = {}
 ) {
   const root = mkdtempSync(join(tmpdir(), "azad-release-select-"))
   roots.push(root)
-  const fake = fakeRelease(root, { versions: VERSIONS })
+  const fake = fakeRelease(root, { versions: VERSIONS, tamper: options.tamper })
   const home = join(root, "home")
   const directory = join(root, "instance")
   const terraform = join(directory, "terraform", "postgres")
@@ -97,6 +102,7 @@ function fixture(
     releaseResolver(directory, request, {
       fetcher: fake.fetcher,
       trust: fake.trust,
+      pqTrust: fake.pqTrust,
       home,
       run,
       execute,
@@ -196,4 +202,13 @@ test("--source deploys a local build, unless the installation runs a newer relea
     sourceSha: "e".repeat(40),
     signed: false,
   })
+})
+
+test("a release whose post-quantum sidecar fails verification is refused before deploy", async () => {
+  const missing = fixture({ tamper: "pq-missing" })
+  await expect(missing.resolve()).rejects.toThrow(
+    "post-quantum signature (5.31.0/manifest.json.pqsig) is missing"
+  )
+  const badSig = fixture({ tamper: "pq-p384" })
+  await expect(badSig.resolve()).rejects.toThrow("P-384 signature is invalid")
 })

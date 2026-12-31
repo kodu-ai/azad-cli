@@ -23,7 +23,9 @@ import {
   unpackArchive,
   verifyArtifact,
   verifyManifest,
+  verifyManifestSidecar,
   type ArtifactName,
+  type PqReleaseKey,
   type ReleaseKey,
   type ReleaseManifest,
   type VerifiedRelease,
@@ -38,6 +40,7 @@ import {
  * <release>/
  *   release.json                 {@link releaseInfoSchema}
  *   manifest.json                the signed manifest, verbatim (signed releases)
+ *   manifest.json.pqsig          its post-quantum sidecar, verbatim (signed releases)
  *   agent-connect-manifest.json  its Agent Connect manifest, verbatim (signed releases)
  *   payload/                     the unpacked updater artifact
  *   web/                         the unpacked web artifact
@@ -50,6 +53,7 @@ import {
 export const RELEASE_LAYOUT = {
   info: "release.json",
   manifest: "manifest.json",
+  manifestSidecar: "manifest.json.pqsig",
   agentConnectManifest: "agent-connect-manifest.json",
   payload: "payload",
   web: "web",
@@ -221,16 +225,19 @@ function infoOf(manifest: ReleaseManifest): ReleaseInfo {
 
 /**
  * A cached public release, when everything in it still verifies: its
- * manifest's signature (and digest, when `expectedSha256` is known), both
- * archives and the Agent Connect manifest against it, and its
- * `release.json`. A payload or web tree that is missing or incomplete is
- * unpacked again, fresh, from the verified archive. Undefined when the
- * release must be downloaded again.
+ * manifest's Ed25519 signature, its post-quantum sidecar (`manifest.json.pqsig`)
+ * over the exact manifest bytes (and digest, when `expectedSha256` is known),
+ * both archives and the Agent Connect manifest against it, and its
+ * `release.json`. A cached release predating `.pqsig` (missing sidecar) returns
+ * undefined so `azad` cleanly re-downloads and verifies it. A payload or web
+ * tree that is missing or incomplete is unpacked again, fresh, from the
+ * verified archive. Undefined when the release must be downloaded again.
  */
 function cachedRelease(
   directory: string,
   version: string,
   trust: readonly ReleaseKey[] | undefined,
+  pqTrust: readonly PqReleaseKey[] | undefined,
   expectedSha256?: string
 ): InstallRelease | undefined {
   let manifest: ReleaseManifest
@@ -240,6 +247,12 @@ function cachedRelease(
     )
     if (expectedSha256 && sha256(bytes) !== expectedSha256) return undefined
     manifest = verifyManifest(bytes, trust)
+    const sidecar = new TextDecoder("utf-8", { fatal: true }).decode(
+      new Uint8Array(
+        readFileSync(join(directory, RELEASE_LAYOUT.manifestSidecar))
+      )
+    )
+    verifyManifestSidecar(bytes, sidecar, pqTrust)
     if (manifest.version !== version) return undefined
     for (const { name } of ARCHIVES)
       verifyArtifact(
@@ -288,6 +301,8 @@ export type ReleaseSource = {
   fetcher?: Fetcher
   /** Replaces the pinned release keys (tests). */
   trust?: readonly ReleaseKey[]
+  /** Replaces the pinned post-quantum release keys (tests). */
+  pqTrust?: readonly PqReleaseKey[]
   /** The home folder whose `~/.azad/cache/releases` is used. */
   home?: string
   note?: (message: string) => void
@@ -318,6 +333,11 @@ async function downloadRelease(
     writeFileSync(join(scratch, RELEASE_LAYOUT.manifest), verified.bytes, {
       mode: 0o600,
     })
+    writeFileSync(
+      join(scratch, RELEASE_LAYOUT.manifestSidecar),
+      verified.sidecar,
+      { mode: 0o600 }
+    )
     for (const { name, into } of ARCHIVES) {
       const archive = join(scratch, artifactOf(manifest, name).path)
       writeFileSync(archive, await client.artifact(manifest, name), {
@@ -376,6 +396,7 @@ export async function publicRelease(
     directory,
     exact,
     source.trust,
+    source.pqTrust,
     pointer?.manifestSha256
   )
   if (cached) return cached
