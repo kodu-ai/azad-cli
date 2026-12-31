@@ -63,6 +63,7 @@ test("a laptop update runs the verified release's updater with the instance's st
     {
       fetcher: release.fetcher,
       trust: release.trust,
+      pqTrust: release.pqTrust,
       run: async (args, options) => {
         runs.push({ args, cwd: options.cwd })
         return { status: 0, stdout: "" }
@@ -106,6 +107,7 @@ test("the updater's exit code is the command's, and an instance that was never d
     await updateMain(["--directory", instance.directory], {
       fetcher: release.fetcher,
       trust: release.trust,
+      pqTrust: release.pqTrust,
       run: async () => ({ status: 75, stdout: "" }),
     })
   ).toBe(75)
@@ -115,6 +117,7 @@ test("the updater's exit code is the command's, and an instance that was never d
     updateMain(["--directory", fresh], {
       fetcher: release.fetcher,
       trust: release.trust,
+      pqTrust: release.pqTrust,
     })
   ).rejects.toThrow("has no deployed installation")
 })
@@ -127,6 +130,7 @@ test("a release older than the first updater azad can run is refused before anyt
     updateMain(["--directory", instance.directory, "--version", "4.20.0"], {
       fetcher: release.fetcher,
       trust: release.trust,
+      pqTrust: release.pqTrust,
       run: async (args) => {
         runs.push(args)
         return { status: 0, stdout: "" }
@@ -150,6 +154,7 @@ test("--status prints the installation's state beside the latest release", async
       {
         fetcher: release.fetcher,
         trust: release.trust,
+        pqTrust: release.pqTrust,
         run: async (args, options) => {
           expect(options.capture).toBe(true)
           expect(args.slice(1)).toEqual([
@@ -232,6 +237,7 @@ test("a Cloudflare container's secrets reach the updater only as a private file,
     {
       fetcher: release.fetcher,
       trust: release.trust,
+      pqTrust: release.pqTrust,
       run: async (args) => {
         seen = args
         const file = args[args.indexOf("--secrets") + 1]
@@ -290,4 +296,28 @@ test("a host run needs its store, executor and an exact version; plain HTTP orig
   expect(releaseOrigin("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787")
   expect(() => releaseOrigin("http://releases.example")).toThrow("https://")
   expect(() => releaseOrigin("https://releases.example/path")).toThrow("https://")
+})
+
+test("update stops before running the updater when the post-quantum sidecar is missing or invalid", async () => {
+  const instance = deployedInstance()
+  for (const [tamper, message] of [
+    ["pq-missing", "post-quantum signature (5.30.0/manifest.json.pqsig) is missing"],
+    ["pq-mldsa", "ML-DSA-65 signature is invalid"],
+    ["pq-p384", "P-384 signature is invalid"],
+  ] as const) {
+    const release = fakeRelease(scratch(), { tamper })
+    const runs: string[][] = []
+    await expect(
+      updateMain(["--directory", instance.directory], {
+        fetcher: release.fetcher,
+        trust: release.trust,
+        pqTrust: release.pqTrust,
+        run: async (args) => {
+          runs.push(args)
+          return { status: 0, stdout: "" }
+        },
+      })
+    ).rejects.toThrow(message)
+    expect(runs).toEqual([])
+  }
 })

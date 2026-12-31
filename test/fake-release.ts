@@ -1,10 +1,11 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js"
 import { expect } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { Fetcher } from "../src/http"
-import { canonical } from "../src/release/signed"
+import { canonical, type PqReleaseKey } from "../src/release/signed"
 
 const sha256 = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex")
@@ -43,13 +44,52 @@ const tampered = (bytes: Uint8Array<ArrayBuffer>) => {
 export const fakeSourceSha = (version: string) =>
   createHash("sha1").update(version).digest("hex")
 
+/** A fresh ML-DSA-65 + P-384 keypair for tests, matching `PqReleaseKey`. */
+export function fakePqReleaseSigner(keyId = "test-pq-key") {
+  const mldsa = ml_dsa65.keygen()
+  const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" })
+  const publicKey: PqReleaseKey = {
+    id: keyId,
+    mldsa65: mldsa.publicKey.toBase64(),
+    p384: p384.publicKey
+      .export({ type: "spki", format: "der" })
+      .toString("base64"),
+  }
+  const signBytes = (
+    manifest: Uint8Array,
+    overrides: Partial<{ keyId: string; mldsa65: string; p384: string }> = {}
+  ) =>
+    `${JSON.stringify({
+      keyId: overrides.keyId ?? keyId,
+      mldsa65:
+        overrides.mldsa65 ??
+        ml_dsa65.sign(manifest, mldsa.secretKey).toBase64(),
+      p384:
+        overrides.p384 ??
+        sign("sha384", manifest, {
+          key: p384.privateKey,
+          dsaEncoding: "der",
+        }).toString("base64"),
+    })}\n`
+  return {
+    publicKey,
+    sign: signBytes,
+    signMldsa: (bytes: Uint8Array) => ml_dsa65.sign(bytes, mldsa.secretKey),
+    signP384: (bytes: Uint8Array) =>
+      sign("sha384", bytes, {
+        key: p384.privateKey,
+        dsaEncoding: "der",
+      }),
+  }
+}
+
 /**
  * Signed releases served from memory, as the public release routes serve
- * them, with their own trusted key. Each version has an updater payload
- * (`payload.json`, `updater/updater.js` and, unless `installer` is false, the
- * install entrypoints), a web build and an Agent Connect manifest. The
- * pointer names `latest` (default the last of `versions`). `root` holds the
- * build files.
+ * them, with their own trusted Ed25519 and post-quantum keys. Each version has
+ * an updater payload (`payload.json`, `updater/updater.js` and, unless
+ * `installer` is false, the install entrypoints), a web build and an Agent
+ * Connect manifest. The pointer names `latest` (default the last of
+ * `versions`). `root` holds the build files.
  */
 export function fakeRelease(
   root: string,
@@ -58,6 +98,7 @@ export function fakeRelease(
     versions?: string[]
     latest?: string
     keyId?: string
+    pqKeyId?: string
     installer?: boolean
     /**
      * The source commit of every version; default `a…a` for one version and
@@ -71,6 +112,11 @@ export function fakeRelease(
       | "pointer-source"
       | "version"
       | "signature"
+      | "pq-missing"
+      | "pq-mldsa"
+      | "pq-p384"
+      | "pq-malformed"
+      | "pq-manifest-bytes"
   } = {}
 ) {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -78,6 +124,7 @@ export function fakeRelease(
     publicKey.export({ format: "jwk" }).x ?? "",
     "base64url"
   ).toString("base64")
+  const pqSigner = fakePqReleaseSigner("test-pq-key")
   const versions = options.versions ?? [options.version ?? "5.30.0"]
   const latest = options.latest ?? versions.at(-1) ?? "5.30.0"
   const files = new Map<string, Uint8Array<ArrayBuffer> | string>()
@@ -148,7 +195,7 @@ export function fakeRelease(
       new TextEncoder().encode(canonical(unsigned)),
       privateKey
     ).toString("base64")
-    const manifest = new TextEncoder().encode(
+    const signedManifest = new TextEncoder().encode(
       JSON.stringify({
         ...unsigned,
         // A signature over something else: valid base64, wrong bytes.
@@ -158,8 +205,41 @@ export function fakeRelease(
         signature,
       })
     )
+    // Extra trailing newline keeps canonical JSON (and Ed25519) valid while
+    // changing the exact raw manifest bytes covered by the `.pqsig` sidecar.
+    const manifest =
+      options.tamper === "pq-manifest-bytes"
+        ? new TextEncoder().encode(`${new TextDecoder().decode(signedManifest)}\n`)
+        : signedManifest
     const base = `/api/v3/releases/${version}`
     files.set(`${base}/manifest.json`, manifest)
+    if (options.tamper !== "pq-missing") {
+      let sidecarText: string
+      if (options.tamper === "pq-malformed") {
+        sidecarText = '{"keyId":"test-pq-key"}'
+      } else if (options.tamper === "pq-mldsa") {
+        const corrupted = new Uint8Array(pqSigner.signMldsa(signedManifest))
+        corrupted[0] ^= 0xff
+        sidecarText = pqSigner.sign(signedManifest, {
+          keyId: options.pqKeyId,
+          mldsa65: corrupted.toBase64(),
+        })
+      } else if (options.tamper === "pq-p384") {
+        const other = new TextEncoder().encode("other manifest bytes")
+        sidecarText = pqSigner.sign(signedManifest, {
+          keyId: options.pqKeyId,
+          p384: pqSigner.signP384(other).toString("base64"),
+        })
+      } else {
+        sidecarText = pqSigner.sign(signedManifest, {
+          keyId: options.pqKeyId,
+        })
+      }
+      files.set(
+        `${base}/manifest.json.pqsig`,
+        new TextEncoder().encode(sidecarText)
+      )
+    }
     files.set(
       `${base}/updater-${version}.tar.gz`,
       options.tamper === "archive" ? tampered(updater) : updater
@@ -197,6 +277,7 @@ export function fakeRelease(
     requested,
     fetcher,
     trust: [{ id: "test-key", publicKey: raw }] as const,
+    pqTrust: [pqSigner.publicKey] as const,
   }
 }
 

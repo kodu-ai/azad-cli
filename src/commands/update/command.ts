@@ -12,6 +12,7 @@ import {
   releaseClient,
   releaseOrigin,
   semverSchema,
+  type PqReleaseKey,
   type ReleaseKey,
   type VerifiedRelease,
 } from "../../release/signed"
@@ -138,6 +139,8 @@ type Dependencies = {
   run?: RunUpdater
   /** Replaces the pinned release keys (tests). */
   trust?: readonly ReleaseKey[]
+  /** Replaces the pinned post-quantum release keys (tests). */
+  pqTrust?: readonly PqReleaseKey[]
 }
 
 /** The updater arguments both modes pass the same way. */
@@ -198,6 +201,7 @@ async function hostUpdate(
       origin,
       fetcher: dependencies.fetcher,
       trust: dependencies.trust,
+      pqTrust: dependencies.pqTrust,
     })
     const release = await client.release(values.version ?? "")
     assertUpdatable(release)
@@ -286,6 +290,7 @@ async function localUpdate(
     origin,
     fetcher: dependencies.fetcher,
     trust: dependencies.trust,
+    pqTrust: dependencies.pqTrust,
   })
   const run = dependencies.run ?? runUpdater
   if (values.status) {
